@@ -3,7 +3,8 @@ const http = require("http");
 
 const PORT = process.env.PORT || 3000;
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY;
-const GEMINI_MODEL = process.env.GEMINI_MODEL || "gemini-3.8-flash";
+const GEMINI_MODEL =
+  process.env.GEMINI_MODEL || "gemini-3.8-flash";
 
 const SYSTEM_PROMPT = `
 Você é Bia, a assistente virtual do projeto Além das Fronteiras (ADF).
@@ -60,6 +61,99 @@ function readBody(req) {
   });
 }
 
+function sleep(ms) {
+  return new Promise(resolve => setTimeout(resolve, ms));
+}
+
+async function callGemini(contents) {
+  const url =
+    `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`;
+
+  const maxAttempts = 3;
+
+  for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+    try {
+      const response = await fetch(url, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          "x-goog-api-key": GEMINI_API_KEY
+        },
+        body: JSON.stringify({
+          systemInstruction: {
+            parts: [{ text: SYSTEM_PROMPT }]
+          },
+          contents,
+          generationConfig: {
+            temperature: 0.7,
+            maxOutputTokens: 900
+          }
+        }),
+        signal: AbortSignal.timeout(45000)
+      });
+
+      const rawResult = await response.text();
+
+      let result;
+
+      try {
+        result = JSON.parse(rawResult);
+      } catch {
+        result = { message: rawResult.slice(0, 1000) };
+      }
+
+      if (response.ok) {
+        return result;
+      }
+
+      const retryable = [429, 500, 502, 503, 504]
+        .includes(response.status);
+
+      console.error("Erro Gemini:", {
+        status: response.status,
+        attempt,
+        maxAttempts,
+        details: result
+      });
+
+      if (!retryable || attempt === maxAttempts) {
+        const error = new Error("Falha na comunicação com Gemini.");
+        error.status = response.status;
+        throw error;
+      }
+
+      const retryAfter = Number(
+        response.headers.get("retry-after")
+      );
+
+      const delay = retryAfter > 0
+        ? Math.min(retryAfter * 1000, 15000)
+        : attempt * 3000;
+
+      console.log(
+        `Gemini indisponível. Nova tentativa em ${delay / 1000}s.`
+      );
+
+      await sleep(delay);
+
+    } catch (error) {
+      if (error.status) {
+        throw error;
+      }
+
+      console.error("Falha de conexão com Gemini:", error.message);
+
+      if (attempt === maxAttempts) {
+        throw error;
+      }
+
+      await sleep(attempt * 3000);
+    }
+  }
+
+  throw new Error("Não foi possível conectar ao Gemini.");
+}
+
 const server = http.createServer(async (req, res) => {
   if (req.method === "OPTIONS") {
     return send(res, 204, {});
@@ -89,7 +183,7 @@ const server = http.createServer(async (req, res) => {
 
   if (!GEMINI_API_KEY) {
     return send(res, 503, {
-      error: "A chave do Gemini não está configurada no servidor."
+      error: "A chave do Gemini não está configurada."
     });
   }
 
@@ -124,9 +218,10 @@ const server = http.createServer(async (req, res) => {
     }
 
     for (const item of history) {
-      const role = item.role === "assistant" || item.role === "model"
-        ? "model"
-        : "user";
+      const role =
+        item.role === "assistant" || item.role === "model"
+          ? "model"
+          : "user";
 
       const text = String(
         item.content || item.message || item.text || ""
@@ -145,36 +240,7 @@ const server = http.createServer(async (req, res) => {
       parts: [{ text: message }]
     });
 
-    const response = await fetch(
-      `https://generativelanguage.googleapis.com/v1beta/models/${GEMINI_MODEL}:generateContent`,
-      {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "x-goog-api-key": GEMINI_API_KEY
-        },
-        body: JSON.stringify({
-          systemInstruction: {
-            parts: [{ text: SYSTEM_PROMPT }]
-          },
-          contents,
-          generationConfig: {
-            temperature: 0.7,
-            maxOutputTokens: 900
-          }
-        })
-      }
-    );
-
-    const result = await response.json();
-
-    if (!response.ok) {
-      console.error("Erro Gemini:", response.status, result);
-
-      return send(res, 502, {
-        error: "Não foi possível obter uma resposta do Gemini. Tente novamente."
-      });
-    }
+    const result = await callGemini(contents);
 
     const answer = result.candidates?.[0]?.content?.parts
       ?.map(part => part.text || "")
@@ -182,6 +248,11 @@ const server = http.createServer(async (req, res) => {
       .trim();
 
     if (!answer) {
+      console.error("Gemini não retornou texto:", {
+        promptFeedback: result.promptFeedback,
+        candidates: result.candidates
+      });
+
       return send(res, 502, {
         error: "O Gemini não retornou uma resposta. Tente novamente."
       });
@@ -192,8 +263,8 @@ const server = http.createServer(async (req, res) => {
   } catch (error) {
     console.error("Erro no servidor:", error.message);
 
-    return send(res, 500, {
-      error: "Ocorreu um erro ao processar sua mensagem."
+    return send(res, 502, {
+      error: "A Bia está temporariamente indisponível. Tente novamente em instantes."
     });
   }
 });
