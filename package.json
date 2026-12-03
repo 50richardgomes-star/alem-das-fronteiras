@@ -1,0 +1,12 @@
+{
+  "name": "alem-das-fronteiras",
+  "version": "1.0.0",
+  "description": "Assistente de IA do projeto Além das Fronteiras",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}
